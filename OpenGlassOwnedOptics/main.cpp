@@ -3,7 +3,6 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
-#include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <array>
 #include <algorithm>
@@ -12,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,16 +35,42 @@ struct Optics {
 void check(HRESULT hr,const char* what) {
  if(FAILED(hr)){char msg[160];std::snprintf(msg,sizeof(msg),"%s (0x%08lX)",what,static_cast<unsigned long>(hr));throw std::runtime_error(msg);}
 }
-std::filesystem::path shaderRoot(){
- std::wstring p(32768,L'\0');DWORD n=GetModuleFileNameW(nullptr,p.data(),static_cast<DWORD>(p.size()));
+// No shader compilation at runtime. Only the three named build outputs next to this executable.
+std::filesystem::path executableDirectory(){
+ std::wstring p(32768,L'\0');
+ DWORD n=GetModuleFileNameW(nullptr,p.data(),static_cast<DWORD>(p.size()));
  if(!n||n>=p.size())throw std::runtime_error("Executable path unavailable");
- p.resize(n);return std::filesystem::path(p).parent_path()/L"shaders";
+ p.resize(n);
+ return std::filesystem::path(p).parent_path();
 }
-ComPtr<ID3DBlob> compile(const std::filesystem::path& p,const char* entry,const char* target){
- ComPtr<ID3DBlob> bytecode,error;HRESULT hr=D3DCompileFromFile(p.c_str(),nullptr,D3D_COMPILE_STANDARD_FILE_INCLUDE,entry,target,
- D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL1,0,bytecode.GetAddressOf(),error.GetAddressOf());
- if(error)std::fprintf(stderr,"%.*s\n",int(error->GetBufferSize()),static_cast<const char*>(error->GetBufferPointer()));
- check(hr,"Compile shader");return bytecode;
+std::vector<std::uint8_t> loadBytecode(const std::filesystem::path& directory,const wchar_t* filename){
+ const auto p=directory/filename;
+ const auto fail=[&](const char* why){throw std::runtime_error(std::string(why)+": "+p.filename().string());};
+ std::ifstream in(p,std::ios::binary|std::ios::ate);
+ if(!in)fail("Missing precompiled shader (rebuild/package all three .cso files)");
+ const std::streamoff n=in.tellg();
+ // Bound allocation and validate the container before asking D3D11 to create a shader.
+ constexpr std::streamoff maxShaderBytes=64LL*1024*1024;
+ if(n<32||n>maxShaderBytes)fail("Invalid shader size");
+ std::vector<std::uint8_t> bytes(static_cast<std::size_t>(n));
+ in.seekg(0);
+ if(!in.read(reinterpret_cast<char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()))||
+    in.peek()!=std::char_traits<char>::eof())fail("Shader file changed or could not be read");
+ if(std::memcmp(bytes.data(),"DXBC",4)!=0)fail("Expected precompiled DXBC shader");
+ // DXBC header: magic, 16-byte checksum, version, declared byte size, chunk count, chunk offsets.
+ auto u32=[&](std::size_t at){
+  return std::uint32_t(bytes[at])|(std::uint32_t(bytes[at+1])<<8)|(std::uint32_t(bytes[at+2])<<16)|(std::uint32_t(bytes[at+3])<<24);
+ };
+ if(u32(24)!=bytes.size())fail("DXBC size mismatch");
+ const std::size_t chunks=u32(28);
+ if(!chunks||chunks>(bytes.size()-32)/4)fail("Invalid DXBC chunk table");
+ const std::size_t headerEnd=32+chunks*4;
+ for(std::size_t i=0;i<chunks;++i){
+  const std::size_t offset=u32(32+i*4);
+  if(offset<headerEnd||offset>bytes.size()-8||u32(offset+4)>bytes.size()-offset-8)
+    fail("DXBC chunk exceeds file");
+ }
+ return bytes;
 }
 Constants params(const Optics& p){
  Constants c{};c.conv[0][0]=1;c.blurBalance[0]=1;
@@ -90,11 +116,13 @@ public:
   b.RenderTargetWriteMask=D3D11_COLOR_WRITE_ENABLE_ALL;check(dev->CreateBlendState(&bl,blend.GetAddressOf()),"Premult blend");
   D3D11_RASTERIZER_DESC rs{};rs.FillMode=D3D11_FILL_SOLID;rs.CullMode=D3D11_CULL_NONE;rs.DepthClipEnable=TRUE;rs.ScissorEnable=TRUE;
   check(dev->CreateRasterizerState(&rs,raster.GetAddressOf()),"Rasterizer");
-  auto dir=shaderRoot();auto v=compile(dir/L"OwnedPreview.hlsl","VSMain","vs_5_0"),copy=compile(dir/L"OwnedPreview.hlsl","CopyPS","ps_5_0");
-  auto g=compile(dir/L"upstream"/L"Blur.PS_BlurV.hlsl","main","ps_5_0");
-  check(dev->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,vs.GetAddressOf()),"VS");
-  check(dev->CreatePixelShader(copy->GetBufferPointer(),copy->GetBufferSize(),nullptr,copyPS.GetAddressOf()),"Copy PS");
-  check(dev->CreatePixelShader(g->GetBufferPointer(),g->GetBufferSize(),nullptr,glassPS.GetAddressOf()),"Original optical PS");
+  auto dir=executableDirectory();
+  const auto v=loadBytecode(dir,L"owned-vs.cso");
+  const auto copy=loadBytecode(dir,L"owned-copy.cso");
+  const auto g=loadBytecode(dir,L"owned-glass.cso");
+  check(dev->CreateVertexShader(v.data(),v.size(),nullptr,vs.GetAddressOf()),"VS (owned-vs.cso)");
+  check(dev->CreatePixelShader(copy.data(),copy.size(),nullptr,copyPS.GetAddressOf()),"Copy PS (owned-copy.cso)");
+  check(dev->CreatePixelShader(g.data(),g.size(),nullptr,glassPS.GetAddressOf()),"Original optical PS (owned-glass.cso)");
   if(hwnd){
    ComPtr<IDXGIDevice> dd;check(dev.As(&dd),"DXGI device");
    ComPtr<IDXGIAdapter> ad;check(dd->GetAdapter(ad.GetAddressOf()),"Adapter");
@@ -151,19 +179,54 @@ int selfTest(){
  std::printf("owned stripes: edge=%u moving=%u outside=%u\n",changed,moved,outside);
  return changed>=50&&moved>=50&&outside==0?0:2;
 }
-LRESULT CALLBACK wndproc(HWND h,UINT m,WPARAM w,LPARAM l){if(m==WM_DESTROY){PostQuitMessage(0);return 0;}return DefWindowProcW(h,m,w,l);}
+// UI thread only. Invalidations re-present the cached private result unless the
+// synthetic scene has changed; no capture, polling of windows, or compositor hooks.
+bool redrawRequested=true;
+LRESULT CALLBACK wndproc(HWND h,UINT m,WPARAM w,LPARAM l){
+ if(m==WM_DESTROY){PostQuitMessage(0);return 0;}
+ if(m==WM_PAINT){PAINTSTRUCT paint{};BeginPaint(h,&paint);EndPaint(h,&paint);redrawRequested=true;return 0;}
+ if(m==WM_SHOWWINDOW||m==WM_SIZE)redrawRequested=true;
+ return DefWindowProcW(h,m,w,l);
+}
+void waitForMessages(DWORD ms){
+ const auto result=MsgWaitForMultipleObjectsEx(0,nullptr,ms,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+ if(result==WAIT_FAILED)throw std::runtime_error("Wait for messages failed");
+}
 int preview(){
  HINSTANCE inst=GetModuleHandleW(nullptr);WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=inst;wc.lpszClassName=L"OwnedOpticsOnly";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
  if(!RegisterClassW(&wc))throw std::runtime_error("Register preview window");
  RECT rect{0,0,LONG(W),LONG(H)};DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;AdjustWindowRect(&rect,style,FALSE);
  HWND h=CreateWindowExW(0,wc.lpszClassName,L"OpenFluidGlass - app-owned synthetic scene",style,CW_USEDEFAULT,CW_USEDEFAULT,rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,inst,nullptr);
  if(!h)throw std::runtime_error("Create preview window");
- Renderer r(h);ShowWindow(h,SW_SHOW);auto start=std::chrono::steady_clock::now();Optics p;
+ Renderer r(h);ShowWindow(h,SW_SHOW);
+ const auto start=std::chrono::steady_clock::now();Optics p;
+ constexpr auto phaseMs=32;
+ bool haveFrame=false;
+ unsigned lastPhase=0;
+ auto elapsedMs=[&]{return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();};
  for(;;){
   MSG m{};while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){if(m.message==WM_QUIT)return 0;TranslateMessage(&m);DispatchMessageW(&m);}
-  if(IsIconic(h)){Sleep(50);continue;}
-  auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
-  auto px=stripes(static_cast<unsigned>((ms/32)%1008));r.render(px,p);r.present();
+  if(IsIconic(h)||IsWindowVisible(h)==0){
+   haveFrame=false; // phase can move while hidden; refresh on restore
+   waitForMessages(INFINITE); // no polling or rendering while minimized/hidden
+   continue;
+  }
+  const auto now=elapsedMs();
+  const auto tick=now/phaseMs;
+  const auto phase=static_cast<unsigned>(tick%1008);
+  const bool changed=!haveFrame||phase!=lastPhase;
+  if(changed){
+   r.render(stripes(phase),p);
+   haveFrame=true;lastPhase=phase;
+  }
+  if(changed||redrawRequested){
+   redrawRequested=false;
+   r.present();
+  }
+  // Wait until the next distinct animation phase or ordinary window message.
+  // If work took longer than a phase, skip missed frames rather than catching up.
+  const auto remaining=(tick+1)*phaseMs-elapsedMs();
+  waitForMessages(remaining>0?static_cast<DWORD>(remaining):0u);
  }
 }
 }
