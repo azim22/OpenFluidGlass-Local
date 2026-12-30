@@ -1,0 +1,42 @@
+name: Local compositor build (compile only)
+on:
+  push:
+    branches: [winrust-integration]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  legacy:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Locate Windows C++ toolchain
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          if (-not $vs) { throw "MSBuild not found" }
+          "OPENGLASS_MSBUILD=$vs" >> $env:GITHUB_ENV
+          & $vs -version
+          python --version
+          git rev-parse HEAD
+      - name: Restore pinned NuGet and vcpkg dependencies
+        shell: pwsh
+        run: |
+          $vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
+          if (-not (Test-Path $vcpkg)) { throw 'vcpkg not found' }
+          & $vcpkg integrate install
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $env:OPENGLASS_MSBUILD OpenGlass.slnx /t:Restore /p:RestorePackagesConfig=true /p:Configuration=Release /p:Platform=x64 /p:OpenGlassInstallerEnabled=false
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Compile Legacy compositor only
+        shell: pwsh
+        run: |
+          & $env:OPENGLASS_MSBUILD OpenGlass\OpenGlass.Legacy.vcxproj /m /p:Configuration=Release /p:Platform=x64 /p:OpenGlassInstallerEnabled=false
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dll = 'Build/x64/Release/legacy/OpenGlass.dll'
+          if (-not (Test-Path $dll)) { throw 'Expected Legacy DLL missing' }
+          Get-FileHash $dll -Algorithm SHA256
+          Write-Host 'COMPILE ONLY. No installation, no service, no DWM injection, no release.'
