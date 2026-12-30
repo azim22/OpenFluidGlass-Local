@@ -1,0 +1,48 @@
+name: Owned optics compile only
+on:
+  workflow_dispatch:
+  push:
+    branches: [winrust-owned-optics]
+permissions:
+  contents: read
+jobs:
+  windows-compile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: C++ build
+        shell: pwsh
+        run: |
+          cmake -S OpenGlassOwnedOptics -B owned-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build owned-build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile shaders without running application
+        shell: pwsh
+        run: |
+          $sdk = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory | Where-Object Name -Match '^\d+\.\d+\.\d+\.\d+$' | Sort-Object { [version]$_.Name } -Descending
+          $fxc = $sdk | ForEach-Object { Join-Path $_.FullName 'x64\fxc.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $fxc) { throw "Windows SDK fxc unavailable" }
+          $sh = 'OpenGlassOwnedOptics\shaders'
+          $expected = @{ 'OpenGlass/Common.hlsli'='efc41bb438dab06824314c6715660c6dca267f77'; 'OpenGlass/Blur.Common.hlsli'='bd025f5a345d26c7daae66d2ff58a58c013bfdc2'; 'OpenGlass/Blur.PS_BlurV.hlsl'='6fcefc2dd67371bbfa3fb83d94bacecb1ccb4aa3' }
+          foreach ($p in $expected.Keys) { if ((git hash-object $p) -ne $expected[$p]) { throw "Unexpected shader source: $p" } }
+          & $fxc /nologo /T vs_5_0 /E VSMain /O1 /Fo 'owned-build\Release\owned-vs.cso' "$sh\OwnedPreview.hlsl"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $fxc /nologo /T ps_5_0 /E CopyPS /O1 /Fo 'owned-build\Release\owned-copy.cso' "$sh\OwnedPreview.hlsl"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $fxc /nologo /T ps_5_0 /E main /O1 /Fo 'owned-build\Release\owned-glass.cso' "OpenGlass\Blur.PS_BlurV.hlsl"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Record source and binary hashes
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -LiteralPath 'owned-build/Release' -File -Recurse | ForEach-Object {
+            @{ path = $_.FullName.Substring((Resolve-Path 'owned-build/Release').Path.Length+1).Replace('\','/'); size = $_.Length; sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+          }
+          @{ commit = (git rev-parse HEAD); mode = 'compile-only'; tests = 'deferred'; files = @($files) } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 'owned-build/Release/provenance.json'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: owned-optics-compile-only
+          if-no-files-found: error
+          path: owned-build/Release/
