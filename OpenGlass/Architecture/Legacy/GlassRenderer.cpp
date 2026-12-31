@@ -678,8 +678,49 @@ HRESULT GlassRenderer::MyCDrawingContext_DrawGeometry(
 		}
 		if (unsigned motionSlot{}; GlassKernel::IsMotionMarker(color.a, motionSlot))
 		{
-			// Wave/droplet window motion is outside WinRust's dock/menu scope.
-			return g_CDrawingContext_DrawGeometry_Org(This, brush, geometry);
+			// Preserve the original implementation for the full engine. This scoped
+			// candidate has no verified owner/target identity for motion markers yet.
+			constexpr bool allowUnscopedMotion = false;
+			if (!allowUnscopedMotion)
+				return g_CDrawingContext_DrawGeometry_Org(This, brush, geometry);
+			if ((motionSlot & 3u) == WindowMotionHandler::c_markerSurface)
+			{
+				// Inside the transforms, right after the window's picture: only where DWM drew it on this frame.
+				WindowMotionHandler::NoteSurface(motionSlot, shapeWorldBounds);
+				return S_OK;
+			}
+			// The droplet is drawn from dwmcore's own fill call, the way the glass is. That call first submits
+			// dwmcore's draw list (CD2DContext::FlushDrawList), which at the second marker still holds the window's
+			// picture. Drawn straight from here, before that submit, the picture landed on top of the droplet.
+			// The brush is clear and never reaches D2D: the fill hook takes the call and fills nothing.
+			bool drawn{ false };
+			const D2D1_COLOR_F clear{ 0.f, 0.f, 0.f, 0.f };
+			auto& motionBrush = g_currentDeviceResources->m_brush;
+			if (!motionBrush)
+			{
+				LOG_IF_FAILED(context->CreateSolidColorBrush(clear, motionBrush.put()));
+			}
+			else
+			{
+				motionBrush->SetColor(clear);
+			}
+			if (motionBrush)
+			{
+				if (!g_ID2D1DeviceContext_FillGeometry_Org)
+				{
+					g_ID2D1DeviceContext_FillGeometry_Org_Address = reinterpret_cast<decltype(g_ID2D1DeviceContext_FillGeometry_Org_Address)>(&HookHelper::get_vftable_from(context)[0x17]);
+					g_ID2D1DeviceContext_FillGeometry_Hook.AttachOnce(g_ID2D1DeviceContext_FillGeometry_Org_Address, &g_ID2D1DeviceContext_FillGeometry_Org);
+				}
+				g_pendingMotion = { true, motionSlot, shapeWorldBounds, d2dContext };
+				LOG_IF_FAILED(drawingContext->FillShapeWithBrush(renderingShape.get(), motionBrush.get()));
+				drawn = !std::exchange(g_pendingMotion.pending, false);
+			}
+			if (!drawn)
+			{
+				// dwmcore did not reach the fill hook. Draw here instead, as before.
+				DrawWindowDroplet(drawingContext, d2dContext, context, motionSlot, shapeWorldBounds, L"direct");
+			}
+			return S_OK;
 		}
 
 		const auto expansion = GlassKernel::GetBlurExpansion();
