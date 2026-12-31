@@ -2007,9 +2007,6 @@ void GlassIntegrity::Startup()
 	HookHelper::ApplyInlineHooks(
 		std::initializer_list<HookHelper::DetourInfo>
 		{
-			{ &g_COcclusionContext_CheckAndRecordOverlayCandidate_Pre_19041_Org, build_before_w10_2004 },
-			{ &g_COcclusionContext_CheckAndRecordOverlayCandidate_19041_Org, !build_before_w10_2004 && build_before_w11_24h2 },
-			{ &g_COcclusionContext_CheckAndRecordOverlayCandidate_26100_Org, !build_before_w11_24h2 },
 			{ &g_COcclusionContext_NodeIntersectsOcclusionRegion_Org, hasNodeIntersectsOcclusionRegion },
 			{ &g_COcclusionContext_CollectRectangleForOcclusion_Pre_20348_Org, build_before_server_2022 },
 			{ &g_COcclusionContext_CollectRectangleForOcclusion_20348_Org, !build_before_server_2022 && build_before_w11_24h2 },
@@ -2072,9 +2069,6 @@ void GlassIntegrity::Shutdown()
 	HookHelper::ApplyInlineHooks(
 		std::initializer_list<HookHelper::DetourInfo>
 		{
-			{ &g_COcclusionContext_CheckAndRecordOverlayCandidate_Pre_19041_Org, build_before_w10_2004 },
-			{ &g_COcclusionContext_CheckAndRecordOverlayCandidate_19041_Org, !build_before_w10_2004 && build_before_w11_24h2 },
-			{ &g_COcclusionContext_CheckAndRecordOverlayCandidate_26100_Org, !build_before_w11_24h2 },
 			{ &g_COcclusionContext_NodeIntersectsOcclusionRegion_Org, hasNodeIntersectsOcclusionRegion },
 			{ &g_COcclusionContext_CollectRectangleForOcclusion_Pre_20348_Org, build_before_server_2022 },
 			{ &g_COcclusionContext_CollectRectangleForOcclusion_20348_Org, !build_before_server_2022 && build_before_w11_24h2 },

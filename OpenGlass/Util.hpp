@@ -253,23 +253,24 @@ namespace OpenGlass::Util
 		BOOL& hwProtectionEnabled
 	)
 	{
+		// WinRust integration: never treat a missing/unknown swap-chain state as clear.
+		// No protection changes or protected back-buffer copies in this candidate.
+		hwProtectionEnabled = TRUE;
+		if (!texture) return E_POINTER;
 		texture->GetDesc(&textureDesc);
+		constexpr UINT restricted = D3D11_RESOURCE_MISC_HW_PROTECTED |
+			D3D11_RESOURCE_MISC_RESTRICTED_CONTENT | D3D11_RESOURCE_MISC_RESTRICT_SHARED_RESOURCE;
+		if ((textureDesc.MiscFlags & restricted) != 0) return E_ACCESSDENIED;
 
-		if ((textureDesc.MiscFlags & D3D11_RESOURCE_MISC_HW_PROTECTED) == D3D11_RESOURCE_MISC_HW_PROTECTED)
-		{
-			hwProtectionEnabled = TRUE;
-		}
-		else
-		{
-			winrt::com_ptr<IDXGISwapChain1> dxgiSwapChain{};
-			if (SUCCEEDED(GetSwapchainFromTexure(texture, dxgiSwapChain)))
-			{
-				winrt::com_ptr<IDXGISwapChainDWM1> dxgiSwapchainDwm{};
-				RETURN_IF_FAILED(dxgiSwapChain->QueryInterface(dxgiSwapchainDwm.put()));
-				RETURN_IF_FAILED(dxgiSwapchainDwm->GetHardwareProtection(&hwProtectionEnabled));
-			}
-		}
-
+		winrt::com_ptr<IDXGISwapChain1> dxgiSwapChain{};
+		RETURN_IF_FAILED(GetSwapchainFromTexure(texture, dxgiSwapChain));
+		if (!dxgiSwapChain) return E_NOINTERFACE;
+		winrt::com_ptr<IDXGISwapChainDWM1> dxgiSwapchainDwm{};
+		RETURN_IF_FAILED(dxgiSwapChain->QueryInterface(dxgiSwapchainDwm.put()));
+		BOOL verifiedProtection = TRUE;
+		RETURN_IF_FAILED(dxgiSwapchainDwm->GetHardwareProtection(&verifiedProtection));
+		if (verifiedProtection) return E_ACCESSDENIED;
+		hwProtectionEnabled = FALSE;
 		return S_OK;
 	}
 

@@ -1,7 +1,7 @@
 name: Local compositor build (compile only)
 on:
   push:
-    branches: [winrust-integration]
+    branches: [winrust-integration, winrust-safety-review]
   workflow_dispatch:
 permissions:
   contents: read

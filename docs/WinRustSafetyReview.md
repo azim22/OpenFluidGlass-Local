@@ -1,0 +1,3 @@
+# WinRust compositor safety review (compile only)
+
+This branch is not a deployable provider. It preserves stock overlay registration, rejects protected or unknown targets before custom background-layer rendering, and removes the motion-marker custom render branch from the dock/menu candidate. It does not establish that every contributing source is safe or that the target belongs to WinRust. The first geometry hook needs a verified channel/resource/visual lifetime correlation, with pass-through for every unverified or unrelated draw. Until that proof and an isolated display-target validation exist, **do not load or install this DLL**. No screen capture, no bypass of content protection, no global change is authorized by the branch.

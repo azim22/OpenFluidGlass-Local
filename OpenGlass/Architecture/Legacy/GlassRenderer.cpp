@@ -678,44 +678,8 @@ HRESULT GlassRenderer::MyCDrawingContext_DrawGeometry(
 		}
 		if (unsigned motionSlot{}; GlassKernel::IsMotionMarker(color.a, motionSlot))
 		{
-			if ((motionSlot & 3u) == WindowMotionHandler::c_markerSurface)
-			{
-				// Inside the transforms, right after the window's picture: only where DWM drew it on this frame.
-				WindowMotionHandler::NoteSurface(motionSlot, shapeWorldBounds);
-				return S_OK;
-			}
-			// The droplet is drawn from dwmcore's own fill call, the way the glass is. That call first submits
-			// dwmcore's draw list (CD2DContext::FlushDrawList), which at the second marker still holds the window's
-			// picture. Drawn straight from here, before that submit, the picture landed on top of the droplet.
-			// The brush is clear and never reaches D2D: the fill hook takes the call and fills nothing.
-			bool drawn{ false };
-			const D2D1_COLOR_F clear{ 0.f, 0.f, 0.f, 0.f };
-			auto& motionBrush = g_currentDeviceResources->m_brush;
-			if (!motionBrush)
-			{
-				LOG_IF_FAILED(context->CreateSolidColorBrush(clear, motionBrush.put()));
-			}
-			else
-			{
-				motionBrush->SetColor(clear);
-			}
-			if (motionBrush)
-			{
-				if (!g_ID2D1DeviceContext_FillGeometry_Org)
-				{
-					g_ID2D1DeviceContext_FillGeometry_Org_Address = reinterpret_cast<decltype(g_ID2D1DeviceContext_FillGeometry_Org_Address)>(&HookHelper::get_vftable_from(context)[0x17]);
-					g_ID2D1DeviceContext_FillGeometry_Hook.AttachOnce(g_ID2D1DeviceContext_FillGeometry_Org_Address, &g_ID2D1DeviceContext_FillGeometry_Org);
-				}
-				g_pendingMotion = { true, motionSlot, shapeWorldBounds, d2dContext };
-				LOG_IF_FAILED(drawingContext->FillShapeWithBrush(renderingShape.get(), motionBrush.get()));
-				drawn = !std::exchange(g_pendingMotion.pending, false);
-			}
-			if (!drawn)
-			{
-				// dwmcore did not reach the fill hook. Draw here instead, as before.
-				DrawWindowDroplet(drawingContext, d2dContext, context, motionSlot, shapeWorldBounds, L"direct");
-			}
-			return S_OK;
+			// Wave/droplet window motion is outside WinRust's dock/menu scope.
+			return g_CDrawingContext_DrawGeometry_Org(This, brush, geometry);
 		}
 
 		const auto expansion = GlassKernel::GetBlurExpansion();
@@ -881,6 +845,24 @@ void GlassRenderer::MyID2D1DeviceContext_FillGeometry(
 )
 {
 	const auto fillGeometryScope = wil::scope_exit([] { g_renderFlag.reset(); });
+	// Candidate guard BEFORE any custom layer initialization or rendering.
+	// A known-clear target is necessary, not sufficient: source/owner correlation
+	// is a separate unresolved acceptance gate. This branch is compile-only.
+	if (g_pendingMotion.pending || g_renderFlag.test(RenderFlag_Backdrop))
+	{
+		winrt::com_ptr<ID2D1Bitmap1> bitmap{};
+		winrt::com_ptr<ID3D11Texture2D> texture{};
+		D3D11_TEXTURE2D_DESC desc{};
+		BOOL protectedTarget = TRUE;
+		if (FAILED(Util::GetTargetBitmapFromD2DContext(This, bitmap)) ||
+			!bitmap || FAILED(Util::GetTextureFromD2DBitmap(bitmap.get(), texture)) ||
+			FAILED(Util::GetDescAndHwProtectionStateFromTexture(texture.get(), desc, protectedTarget)) ||
+			protectedTarget)
+		{
+			g_pendingMotion.pending = false;
+			return g_ID2D1DeviceContext_FillGeometry_Org(This, geometry, brush, opacityBrush);
+		}
+	}
 	if (g_pendingMotion.pending)
 	{
 		// A motion marker (the marker branch in MyCDrawingContext_DrawGeometry). dwmcore submitted its draw list
